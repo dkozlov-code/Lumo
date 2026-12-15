@@ -2,6 +2,7 @@ name: Lumo
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", ".github/workflows/**", "README.md"]
   workflow_dispatch:
 concurrency:
   group: release
@@ -41,19 +42,3 @@ jobs:
           gh release create "v0.4.${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" Lumo-macOS-arm64.zip SHA256.txt --target "$GITHUB_SHA" --title "Lumo 0.4 · build $GITHUB_RUN_NUMBER" --notes "Apple Silicon · macOS 14+ · Ad hoc signature, no notarization."
         env:
           GH_TOKEN: ${{ github.token }}
-  pages:
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-      contents: read
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: docs
-      - uses: actions/deploy-pages@v4
-        id: deploy
