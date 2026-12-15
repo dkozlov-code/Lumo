@@ -7,6 +7,7 @@ mod ui;
 fn main() {
     if std::env::args().any(|a| a == "--install-smoke-model") {
         model::install(0, 0).expect("ONNX install");
+        eprintln!("Model installation and ONNX session ready");
         return;
     }
     ui::run()

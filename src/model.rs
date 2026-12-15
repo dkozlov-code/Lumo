@@ -161,6 +161,23 @@ struct Engine {
     tokenizer: Tokenizer,
 }
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+
+// ort 2.0.0-rc.10 keeps the environment in a static OnceLock, which Rust
+// never drops. Release it after the last session but before the dylib's
+// logger mutex is destroyed on macOS (onnxruntime issue #24579).
+#[cfg(target_os = "macos")]
+extern "C" fn shutdown_ort() {
+    use ort::AsPointer;
+    REVISION.fetch_add(1, SeqCst);
+    let mut engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    drop(engine.take());
+    // No worker can re-enter ONNX from this point until process termination.
+    std::mem::forget(engine);
+    if let Ok(env) = ort::environment::get_environment() {
+        unsafe { (ort::api().ReleaseEnv)(env.ptr().cast_mut()) }
+    }
+}
+
 fn with_engine<T>(i: usize, f: impl FnOnce(&mut Engine) -> Fallible<T>) -> Fallible<T> {
     let mut guard = ENGINE.lock().map_err(|_| "ONNX lock")?;
     if guard.as_ref().map(|e| e.index) != Some(i) {
@@ -177,7 +194,18 @@ fn with_engine<T>(i: usize, f: impl FnOnce(&mut Engine) -> Fallible<T>) -> Falli
             if !lib.is_file() {
                 return Err("missing ONNX Runtime".into());
             }
-            ort::init_from(lib.display().to_string()).commit()?;
+            ort::init_from(lib.display().to_string())
+                .with_telemetry(false)
+                .commit()?;
+            #[cfg(target_os = "macos")]
+            {
+                unsafe extern "C" {
+                    fn atexit(cb: extern "C" fn()) -> i32;
+                }
+                if unsafe { atexit(shutdown_ort) } != 0 {
+                    return Err("ONNX shutdown hook".into());
+                }
+            }
             let _ = INIT.set(());
         }
         let spec = &SPECS[i];

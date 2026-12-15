@@ -18,6 +18,8 @@ jobs:
       - run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       - run: rustup update stable && rustup default stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo test --locked --release
       - run: cargo build --locked --release
       - run: |
