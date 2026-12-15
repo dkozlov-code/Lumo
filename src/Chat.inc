@@ -5,7 +5,12 @@ static NSMutableArray<NSDictionary *> *turns;
 static NSTextField *composer, *modelBadge;
 static NSTextView *transcript;
 static NSButton *sendButton;
-static NSURLSessionDataTask *request;
+extern void changeRevision(NSUInteger ticket);
+extern char *localAnswer(NSUInteger index, NSUInteger ticket, const char *body,
+                         NSUInteger limit);
+extern void releaseAnswer(char *answer);
+static BOOL request;
+static NSUInteger modelIndex;
 static NSUInteger revision;
 static NSString *pendingText, *notice;
 
@@ -81,8 +86,8 @@ static void redrawChat(void) {
 }
 static void cancelAnswer(BOOL reset) {
   revision++;
-  [request cancel];
-  request = nil;
+  changeRevision(revision);
+  request = NO;
   if (reset) {
     [turns removeAllObjects];
     composer.stringValue = @"";
@@ -93,7 +98,7 @@ static void cancelAnswer(BOOL reset) {
   redrawChat();
 }
 static void sendMessage(void);
-@interface ChatControls : NSObject <NSURLSessionTaskDelegate>
+@interface ChatControls : NSObject
 @end
 @implementation ChatControls
 - (void)submit:(id)sender {
@@ -105,16 +110,9 @@ static void sendMessage(void);
 - (void)clearChat:(id)sender {
   cancelAnswer(YES);
 }
-- (void)URLSession:(NSURLSession *)session
-                          task:(NSURLSessionTask *)task
-    willPerformHTTPRedirection:(NSHTTPURLResponse *)response
-                    newRequest:(NSURLRequest *)next
-             completionHandler:(void (^)(NSURLRequest *))handler {
-  handler(nil);
-}
 @end
 static ChatControls *chatControls;
-static NSURLSession *localSession;
+
 static void sendMessage(void) {
   NSString *text = [composer.stringValue
       stringByTrimmingCharactersInSet:NSCharacterSet
@@ -138,77 +136,51 @@ static void sendMessage(void) {
                   @"только этот диалог. Не выдумывай действия на компьютере.")
            atIndex:0];
   [context addObject:message(@"user", text)];
-  NSDictionary *payload = @{
-    @"model" : chatModel,
-    @"messages" : context,
-    @"stream" : @NO,
-    @"options" :
-        @{@"num_ctx" : @8192, @"num_predict" : @256, @"temperature" : @0.65}
-  };
-  NSMutableURLRequest *post = [NSMutableURLRequest
-      requestWithURL:[NSURL URLWithString:@"http://127.0.0.1:11434/api/chat"]];
-  post.HTTPMethod = @"POST";
-  post.timeoutInterval = 120;
-  [post setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-  post.HTTPBody =
-      [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-  NSUInteger ticket = ++revision;
+  NSData *data =
+      [NSJSONSerialization dataWithJSONObject:context options:0 error:nil];
+  NSString *body =
+      [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+  if (!body)
+    return;
+  NSUInteger ticket = ++revision, index = modelIndex;
+  changeRevision(ticket);
   pendingText = text;
   notice = nil;
   composer.stringValue = @"";
-  request = [localSession
-      dataTaskWithRequest:post
-        completionHandler:^(NSData *data, NSURLResponse *response,
-                            NSError *err) {
-          if (ticket != revision)
-            return;
-          NSInteger code = [(NSHTTPURLResponse *)response statusCode];
-          id obj = data ? [NSJSONSerialization JSONObjectWithData:data
-                                                          options:0
-                                                            error:nil]
-                        : nil;
-          id msg =
-              [obj isKindOfClass:NSDictionary.class] ? obj[@"message"] : nil;
-          id content =
-              [msg isKindOfClass:NSDictionary.class] ? msg[@"content"] : nil;
-          NSString *answer =
-              [content isKindOfClass:NSString.class]
-                  ? [content
-                        stringByTrimmingCharactersInSet:
-                            NSCharacterSet.whitespaceAndNewlineCharacterSet]
-                  : nil;
-          request = nil;
-          pendingText = nil;
-          if (err || code != 200 || !answer.length) {
-            composer.stringValue = text;
-            notice =
-                code == 404
-                    ? @"Модель не найдена. Загрузите её снова в настройках."
-                    : @"Нет ответа. Проверьте Ollama и отправьте ещё раз.";
-          } else {
-            [turns addObject:message(@"user", text)];
-            [turns addObject:message(@"assistant", answer)];
-            trimTurns(turns, 6000);
-            if (chat.isVisible && !sleeping)
-              touched = CACurrentMediaTime();
-          }
-          redrawChat();
-        }];
+  request = YES;
   redrawChat();
-  [request resume];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    @autoreleasepool {
+      NSUInteger limit = [NSProcessInfo.processInfo.arguments
+                             containsObject:@"--lumo-smoke-test"]
+                             ? 10
+                             : 160;
+      char *buffer = localAnswer(index, ticket, body.UTF8String, limit);
+      NSString *answer = [NSString stringWithUTF8String:buffer];
+      releaseAnswer(buffer);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (ticket != revision)
+          return;
+        request = NO;
+        pendingText = nil;
+        if (!answer.length) {
+          composer.stringValue = text;
+          notice = @"Нет ответа. Проверьте модель в настройках.";
+        } else {
+          [turns addObject:message(@"user", text)];
+          [turns addObject:message(@"assistant", answer)];
+          trimTurns(turns, 6000);
+          if (chat.isVisible && !sleeping)
+            touched = CACurrentMediaTime();
+        }
+        redrawChat();
+      });
+    }
+  });
 }
 static void createChat(void) {
   chatControls = [ChatControls new];
   turns = [NSMutableArray array];
-  NSURLSessionConfiguration *config =
-      NSURLSessionConfiguration.ephemeralSessionConfiguration;
-  config.URLCache = nil;
-  config.HTTPCookieStorage = nil;
-  config.connectionProxyDictionary = @{};
-  localSession =
-      [NSURLSession sessionWithConfiguration:config
-                                    delegate:chatControls
-                               delegateQueue:NSOperationQueue.mainQueue];
   chat = [[NSPanel alloc]
       initWithContentRect:NSMakeRect(0, 0, 336, 368)
                 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
@@ -289,14 +261,15 @@ void openChat(void) {
     [chat makeFirstResponder:composer];
 }
 void setChatModel(int index) {
-  NSString *model = index == 1   ? @"smollm2:135m"
-                    : index == 2 ? @"qwen2.5:0.5b"
+  NSString *model = index == 1   ? @"SmolLM2 135M"
+                    : index == 2 ? @"Qwen 0.5B"
                                  : @"";
   if ([chatModel isEqual:model])
     return;
   cancelAnswer(YES);
   [chat orderOut:nil];
   chatModel = model;
+  modelIndex = index ? index - 1 : 0;
   if (statusItem)
     statusItem.menu = petMenu();
 }
@@ -309,7 +282,7 @@ static void testChat(int stage) {
     return;
   }
   if (stage == 0) {
-    setChatModel(2);
+    setChatModel(1);
     openChat();
     if (!chat.isVisible || !turns || turns.count)
       exit(19);
@@ -325,7 +298,11 @@ static void testChat(int stage) {
   } else {
     if (turns.count != 4)
       exit(21);
-    trimTurns(turns, 60);
+    NSUInteger budget = 0;
+    for (int j = 2; j < 4; j++)
+      budget += [turns[j][@"content"]
+          lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    trimTurns(turns, budget);
     if (turns.count != 2 || ![turns[0][@"content"] isEqual:@"Как меня зовут?"])
       exit(22);
     setChatModel(0);

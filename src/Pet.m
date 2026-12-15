@@ -3,7 +3,13 @@
 #import <SceneKit/SceneKit.h>
 #include <unistd.h>
 
-static NSPanel *panel;
+static NSPanel *panel, *hitPanel;
+static CGWindowID boundWindow;
+static pid_t boundOwner;
+static int anchorCorner = 3;
+static BOOL compact, edgeHidden, moved;
+static BOOL pickWindow(BOOL snap);
+static CGFloat petScale = 1;
 static SCNNode *body, *head, *eyes[2], *arms[2], *fins[6], *tailNode;
 static BOOL pinned, dragging;
 static NSPoint target, start, origin;
@@ -231,6 +237,8 @@ void interact(int kind) {
   }
   if (kind == 6) {
     pinned = NO;
+    boundWindow = 0;
+    edgeHidden = NO;
     say(@"Я рядом", 1.6);
   }
   statusItem.menu = petMenu();
@@ -369,7 +377,7 @@ static void setupControls(void) {
   snack.hidden = YES;
 }
 
-@interface PetView : SCNView
+@interface PetView : NSView
 @end
 @implementation PetView
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
@@ -385,6 +393,7 @@ static void setupControls(void) {
   else if (event.modifierFlags & NSEventModifierFlagOption)
     interact(1);
   touched = CACurrentMediaTime();
+  moved = NO;
   start = NSEvent.mouseLocation;
   origin = panel.frame.origin;
   dragging = YES;
@@ -393,13 +402,22 @@ static void setupControls(void) {
   if (!dragging)
     return;
   NSPoint p = NSEvent.mouseLocation;
+  if (!moved && hypot(p.x - start.x, p.y - start.y) < 3)
+    return;
+  moved = YES;
+  velocityX = velocityY = 0;
+  boundWindow = 0;
+  compact = NO;
   pinned = YES;
   target = NSMakePoint(origin.x + p.x - start.x, origin.y + p.y - start.y);
   pinnedSpot = target;
   [panel setFrameOrigin:target];
 }
 - (void)mouseUp:(NSEvent *)event {
-  if (dragging && event.clickCount == 2)
+  if (dragging && moved) {
+    if (pickWindow(YES))
+      say(@"✦  Угол закреплён", 1.1);
+  } else if (dragging && event.clickCount == 2)
     interact(6);
   dragging = NO;
 }
@@ -414,55 +432,30 @@ static void setupControls(void) {
 }
 @end
 static BOOL docked(void) {
-  return !chat.isVisible && home && dashboard.isVisible &&
-         !dashboard.isMiniaturized && NSApp.isActive && !game;
+  return !boundWindow && !pinned && !chat.isVisible && home &&
+         dashboard.isVisible && !dashboard.isMiniaturized && NSApp.isActive &&
+         !game;
 }
-static void locate(void) {
-  if (chat.isVisible || game || dragging || docked())
-    return;
-  if (pinned) {
-    target = pinnedSpot;
-    return;
-  }
-  if (NSApp.isActive && dashboard.isVisible) {
-    NSRect f = dashboard.frame;
-    target = NSMakePoint(NSMaxX(f) + 2, NSMidY(f) - 88);
-    NSRect screen = (dashboard.screen ?: NSScreen.mainScreen).visibleFrame;
-    if (target.x + 176 > NSMaxX(screen))
-      target.x = fmax(NSMinX(screen), NSMinX(f) - 178);
-    return;
-  }
-  pid_t pid =
-      NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-  NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
-      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-      kCGNullWindowID));
-  for (NSDictionary *w in list) {
-    if ([w[(__bridge id)kCGWindowOwnerPID] intValue] != pid ||
-        [w[(__bridge id)kCGWindowLayer] intValue] != 0)
-      continue;
-    CGRect r;
-    if (!CGRectMakeWithDictionaryRepresentation(
-            (__bridge CFDictionaryRef)w[(__bridge id)kCGWindowBounds], &r) ||
-        r.size.width < 260 || r.size.height < 180)
-      continue;
-    CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame) - r.origin.y;
-    NSPoint anchor = NSMakePoint(CGRectGetMaxX(r) - 100, top - 30);
-    for (NSScreen *screen in NSScreen.screens)
-      if (NSPointInRect(anchor, screen.frame)) {
-        NSRect f = screen.visibleFrame;
-        target.x = fmax(NSMinX(f), fmin(NSMaxX(f) - 176, anchor.x - 88));
-        target.y = fmax(NSMinY(f), fmin(NSMaxY(f) - 176, top - 28));
-        return;
-      }
-  }
-}
+#include "Anchors.inc"
 static void frame(void) {
   double t = CACurrentMediaTime(), dt = fmin(.05, t - last);
   last = t;
   NSPoint p = panel.frame.origin, c = NSEvent.mouseLocation;
   if (game)
     updateGame(t);
+  BOOL passThrough = !dragging && !game &&
+                     (NSEvent.modifierFlags & NSEventModifierFlagShift) &&
+                     NSPointInRect(c, panel.frame);
+  BOOL hidden =
+      passThrough || (edgeHidden && !game && !chat.isVisible && !docked());
+  if (hitPanel.ignoresMouseEvents != hidden)
+    hitPanel.ignoresMouseEvents = hidden;
+  if (panel.alphaValue != (hidden ? 0 : 1)) {
+    panel.alphaValue = hidden ? 0 : 1;
+    hitPanel.alphaValue = panel.alphaValue;
+  }
+  CGFloat wanted = compact && !dragging && !game && !docked() ? .36 : 1;
+  petScale += (wanted - petScale) * (1 - exp(-18 * dt));
   caption.hidden = t > captionUntil;
   if (docked() && !dragging) {
     NSRect f = [dashboard convertRectToScreen:dashboard.contentView.bounds];
@@ -525,6 +518,18 @@ static void frame(void) {
                     0);
   body.scale = V(1 - .016 * breath + .1 * happy,
                  1 + .023 * breath - .13 * sleeping + .1 * lit, 1);
+  body.scale = V(body.scale.x * petScale, body.scale.y * petScale, petScale);
+  body.position = V(body.position.x * petScale, body.position.y * petScale, 0);
+  // The render panel is fully click-through. Only the central flame has a mouse
+  // window.
+  CGFloat factor = 176. / 4.6;
+  NSPoint mid = NSMakePoint(NSMidX(panel.frame) + body.position.x * factor,
+                            NSMidY(panel.frame) +
+                                (body.position.y - .22 * petScale) * factor);
+  CGFloat hw = round(25 * petScale), hh = round(28 * petScale);
+  NSRect hit = NSMakeRect(round(mid.x) - hw, round(mid.y) - hh, 2 * hw, 2 * hh);
+  if (!NSEqualRects(hitPanel.frame, hit))
+    [hitPanel setFrame:hit display:NO];
   body.eulerAngles =
       V(0, .43 * dance * cos(7 * t),
         .32 * dance * sin(7 * t) + .21 * happy + .025 * sin(t * 2) -
@@ -568,13 +573,33 @@ void launchPet(void) {
   panel.hidesOnDeactivate = NO;
   panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                              NSWindowCollectionBehaviorFullScreenAuxiliary;
-  PetView *v = [[PetView alloc] initWithFrame:NSMakeRect(0, 0, 176, 176)
+  SCNView *v = [[SCNView alloc] initWithFrame:NSMakeRect(0, 0, 176, 176)
                                       options:nil];
   scene(v);
   panel.contentView = v;
   setupControls();
+  NSInteger corner =
+      [NSUserDefaults.standardUserDefaults integerForKey:@"corner"];
+  if (corner >= 1 && corner <= 4)
+    anchorCorner = (int)corner - 1;
+  panel.ignoresMouseEvents = YES;
   [panel orderFrontRegardless];
-  [NSTimer scheduledTimerWithTimeInterval:.18
+  hitPanel = [[NSPanel alloc]
+      initWithContentRect:NSMakeRect(target.x + 63, target.y + 52, 50, 56)
+                styleMask:NSWindowStyleMaskBorderless |
+                          NSWindowStyleMaskNonactivatingPanel
+                  backing:NSBackingStoreBuffered
+                    defer:NO];
+  hitPanel.opaque = NO;
+  hitPanel.backgroundColor = [NSColor colorWithWhite:0 alpha:.015];
+  hitPanel.level = panel.level;
+  hitPanel.hasShadow = NO;
+  hitPanel.hidesOnDeactivate = NO;
+  hitPanel.collectionBehavior = panel.collectionBehavior;
+  hitPanel.contentView =
+      [[PetView alloc] initWithFrame:NSMakeRect(0, 0, 50, 56)];
+  [hitPanel orderFrontRegardless];
+  [NSTimer scheduledTimerWithTimeInterval:.10
                                   repeats:YES
                                     block:^(NSTimer *timer) {
                                       locate();
@@ -593,6 +618,21 @@ void launchPet(void) {
         dispatch_get_main_queue(), ^{
           if (!dashboard || !panel.isVisible || !statusItem.menu || !last)
             exit(11);
+          if (!panel.ignoresMouseEvents || hitPanel.ignoresMouseEvents ||
+              NSWidth(hitPanel.frame) > 50)
+            exit(24);
+          for (int k = 0; k < 4; k++) {
+            BOOL small = NO;
+            NSRect screen = NSMakeRect(-1600, 0, 1600, 900);
+            NSPoint a = landing(screen, screen, k, &small);
+            if (!small || hypot(a.x + 88 - windowCorner(screen, k).x,
+                                a.y + 88 - windowCorner(screen, k).y) > 35)
+              exit(25);
+            NSRect rect = NSMakeRect(-1300, 200, 600, 480);
+            NSPoint b = landing(rect, screen, k, &small);
+            if (small || NSPointInRect(NSMakePoint(b.x + 88, b.y + 88), rect))
+              exit(26);
+          }
           [dashboard performClose:nil];
           dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
                          dispatch_get_main_queue(), ^{

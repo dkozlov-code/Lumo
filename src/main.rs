@@ -1,9 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::PathBuf};
+mod model;
 #[cfg(target_os = "macos")]
 mod ui;
 #[cfg(target_os = "macos")]
 fn main() {
+    if std::env::args().any(|a| a == "--install-smoke-model") {
+        model::install(0, 0).expect("ONNX install");
+        return;
+    }
     ui::run()
 }
 #[cfg(not(target_os = "macos"))]

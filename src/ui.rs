@@ -2,7 +2,7 @@ use super::*;
 use gpui::{App, prelude::*, *};
 use std::{
     ffi::{CStr, c_char},
-    process::Command,
+    sync::atomic::Ordering::SeqCst,
     sync::mpsc::{Receiver, channel},
     time::{Duration, Instant},
 };
@@ -20,7 +20,7 @@ unsafe extern "C" {
     fn activity(sites: i32) -> *const c_char;
     fn setMood(m: i32);
 }
-const MODELS: [&str; 2] = ["smollm2:135m", "qwen2.5:0.5b"];
+use crate::model::MODELS;
 fn sync_model(model: &str) {
     let index = MODELS
         .iter()
@@ -35,6 +35,7 @@ struct Dashboard {
     page: usize,
     yesterday: bool,
     status: String,
+    downloading: bool,
     pending: Option<Receiver<ResultMsg>>,
     last: Instant,
     erase: bool,
@@ -46,57 +47,36 @@ fn day(back: bool) -> String {
 fn duration(s: u64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
-fn ollama(model: String, key: Option<String>) -> ResultMsg {
-    let (route, body) = if let Some(name) = &key {
-        (
-            "generate",
-            serde_json::json!({"model":model,"stream":false,"prompt":format!("Classify app or website {name:?} for office work. Reply with one word only: WORK, FUN or OTHER."),"options":{"temperature":0,"num_predict":6}}),
-        )
-    } else {
-        ("pull", serde_json::json!({"name":model,"stream":false}))
-    };
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "-q",
-            "--noproxy",
-            "*",
-            "-fsS",
-            "--max-time",
-            "900",
-            "-H",
-            "Content-Type: application/json",
-            "-d",
-            &body.to_string(),
-            &format!("http://127.0.0.1:11434/api/{route}"),
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err("Проверьте, запущен ли Ollama".into());
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+fn model_job(model: String, key: Option<String>, ticket: usize) -> ResultMsg {
+    let i = MODELS
+        .iter()
+        .position(|&m| m == model)
+        .ok_or("Выберите модель ONNX")?;
     if let Some(key) = key {
-        let answer = v["response"].as_str().unwrap_or("").trim().to_uppercase();
-        Ok((
-            key,
-            Some(if answer.starts_with("WORK") {
-                1
-            } else if answer.starts_with("FUN") {
-                -1
-            } else {
-                0
-            }),
-        ))
-    } else if v["status"] == "success" {
-        Ok((model, None))
+        let label = model::classify(i, &key)
+            .map_err(|_| "Проверьте модель. Нажмите для повторной загрузки.")?;
+        Ok((key, Some(label)))
     } else {
-        Err("Ошибка загрузки".into())
+        model::install(i, ticket)?;
+        Ok((model, None))
+    }
+}
+fn model_label(i: usize) -> String {
+    if model::installed(MODELS[i]) {
+        format!("✓ {}", MODELS[i])
+    } else {
+        ["↓ Smol · 139 МБ", "↓ Qwen · 519 МБ"][i].into()
     }
 }
 impl Dashboard {
     fn job(&mut self, model: String, key: Option<String>) {
-        if self.pending.is_some() {
+        if self.pending.is_some() && (key.is_some() || self.downloading) {
             return;
+        }
+        self.downloading = key.is_none();
+        let ticket = model::DOWNLOAD_ID.load(SeqCst);
+        if self.downloading {
+            model::PROGRESS.store(0, SeqCst);
         }
         let (tx, rx) = channel();
         self.pending = Some(rx);
@@ -107,7 +87,7 @@ impl Dashboard {
         }
         .into();
         std::thread::spawn(move || {
-            let _ = tx.send(ollama(model, key));
+            let _ = tx.send(model_job(model, key, ticket));
         });
     }
     fn save(&mut self) {
@@ -118,6 +98,7 @@ impl Dashboard {
     fn tick(&mut self) {
         let mut dirty = false;
         if let Some(result) = self.pending.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.downloading = false;
             self.pending = None;
             self.status.clear();
             match result {
@@ -500,9 +481,9 @@ impl Dashboard {
                 )),
             )
             .child(soft("При закрытии окна огонёк остаётся в строке меню."))
-            .child(div().mt_4().child("Категории"))
+            .child(div().mt_4().child("Чат и категории"))
             .child(soft(format!(
-                "Локально через Ollama   ·   {}",
+                "ONNX на Mac   ·   {}",
                 if self.book.model.is_empty() {
                     "Правила"
                 } else {
@@ -514,13 +495,13 @@ impl Dashboard {
                     .text_xs()
                     .child(button(
                         7,
-                        "↓ SmolLM2".into(),
+                        model_label(0),
                         |s| s.job(MODELS[0].into(), None),
                         cx,
                     ))
                     .child(button(
                         8,
-                        "↓ Qwen 0.5B".into(),
+                        model_label(1),
                         |s| s.job(MODELS[1].into(), None),
                         cx,
                     ))
@@ -528,6 +509,8 @@ impl Dashboard {
                         5,
                         "Правила".into(),
                         |s| {
+                            s.downloading = false;
+                            model::DOWNLOAD_ID.fetch_add(1, SeqCst);
                             s.pending = None;
                             sync_model("");
                             s.book.model.clear();
@@ -537,7 +520,28 @@ impl Dashboard {
                         cx,
                     )),
             )
-            .child(soft(self.status.clone()))
+            .child(if self.downloading {
+                let n = model::PROGRESS.load(SeqCst);
+                row()
+                    .child(soft(if n == 100 {
+                        "Запускаю ONNX…".to_string()
+                    } else {
+                        format!("Загрузка и проверка   {n}%")
+                    }))
+                    .child(button(
+                        31,
+                        "Отмена".into(),
+                        |s| {
+                            model::DOWNLOAD_ID.fetch_add(1, SeqCst);
+                            s.pending = None;
+                            s.downloading = false;
+                            s.status.clear()
+                        },
+                        cx,
+                    ))
+            } else {
+                row().child(soft(self.status.clone()))
+            })
             .child(
                 row().mt_4().child("Данные на Mac").child(
                     div().text_color(rgb(ROSE)).child(button(
@@ -555,6 +559,8 @@ impl Dashboard {
                                     paused: true,
                                     ..Default::default()
                                 };
+                                s.downloading = false;
+                                model::DOWNLOAD_ID.fetch_add(1, SeqCst);
                                 s.pending = None;
                                 s.status.clear();
                                 s.erase = false
@@ -651,7 +657,11 @@ pub fn run() {
                         }
                     })
                     .detach();
-                    let book = Book::load().expect("Unreadable activity.json");
+                    let mut book = Book::load().expect("Unreadable activity.json");
+                    if !model::installed(&book.model) {
+                        book.model.clear();
+                        book.automatic.clear();
+                    }
                     sync_model(&book.model);
                     Dashboard {
                         book,
@@ -659,6 +669,7 @@ pub fn run() {
                         page: 0,
                         yesterday: false,
                         status: String::new(),
+                        downloading: false,
                         pending: None,
                         last: Instant::now(),
                         erase: false,
