@@ -1,0 +1,48 @@
+name: Lumo
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: release
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15
+    permissions:
+      contents: write
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - run: |
+          mkdir -p Lumo.app/Contents/MacOS
+          cp target/release/lumo Lumo.app/Contents/MacOS/
+          cp Info.plist Lumo.app/Contents/
+          codesign --force --sign - Lumo.app
+          codesign --verify Lumo.app
+          ditto -c -k --keepParent Lumo.app Lumo-macOS-arm64.zip
+          shasum -a 256 Lumo-macOS-arm64.zip > SHA256.txt
+          gh release create "v0.1.${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" Lumo-macOS-arm64.zip SHA256.txt --target "$GITHUB_SHA" --title "Lumo · build $GITHUB_RUN_NUMBER" --notes "Apple Silicon · macOS 14+ · Ad hoc signature, no notarization."
+        env:
+          GH_TOKEN: ${{ github.token }}
+  pages:
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+      - uses: actions/deploy-pages@v4
+        id: deploy
