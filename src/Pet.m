@@ -121,7 +121,9 @@ static void say(NSString *text, double duration) {
   captionUntil = CACurrentMediaTime() + duration;
   caption.hidden = NO;
 }
+static NSPanel *chat;
 static void present(void) {
+  [chat orderOut:nil];
   [NSApp activateIgnoringOtherApps:YES];
   if (dashboard.isMiniaturized)
     [dashboard deminiaturize:nil];
@@ -201,6 +203,7 @@ void interact(int kind) {
   action = 0;
   sleeping = NO;
   if (kind == 4 || kind == 5) {
+    [chat orderOut:nil];
     beforeGame = target;
     score = 0;
     elapsedMs = 0;
@@ -283,10 +286,14 @@ static void updateGame(double now) {
   }
 }
 
+#include "Chat.inc"
 @interface LumoMenu : NSObject
 @end
 static LumoMenu *controller;
 @implementation LumoMenu
+- (void)talk:(id)sender {
+  openChat();
+}
 - (void)open:(id)sender {
   present();
 }
@@ -299,6 +306,12 @@ static LumoMenu *controller;
 @end
 static NSMenu *petMenu(void) {
   NSMenu *menu = [NSMenu new];
+  if (chatModel.length && !game) {
+    NSMenuItem *talk = [menu addItemWithTitle:@"Чат с Lumo"
+                                       action:@selector(talk:)
+                                keyEquivalent:@""];
+    talk.target = controller;
+  }
   NSArray *labels = @[
     @"Открыть Lumo", @"Накормить", @"Танцевать",
     sleeping ? @"Разбудить" : @"Уложить спать", @"Догонялки", @"Сигнал",
@@ -393,16 +406,19 @@ static void setupControls(void) {
 - (void)rightMouseDown:(NSEvent *)event {
   if (game)
     finish(@"Игра завершена");
+  else if (chatModel.length &&
+           !(event.modifierFlags & NSEventModifierFlagOption))
+    openChat();
   else
     present();
 }
 @end
 static BOOL docked(void) {
-  return home && dashboard.isVisible && !dashboard.isMiniaturized &&
-         NSApp.isActive && !game;
+  return !chat.isVisible && home && dashboard.isVisible &&
+         !dashboard.isMiniaturized && NSApp.isActive && !game;
 }
 static void locate(void) {
-  if (game || dragging || docked())
+  if (chat.isVisible || game || dragging || docked())
     return;
   if (pinned) {
     target = pinnedSpot;
@@ -465,6 +481,8 @@ static void frame(void) {
     if (hypot(p.x - panel.frame.origin.x, p.y - panel.frame.origin.y) > .15)
       [panel setFrameOrigin:p];
   }
+  if (chat.isVisible)
+    positionChat();
   double dx = c.x - p.x - 88, dy = c.y - p.y - 88;
   double travel = hypot(previousMouse.x - c.x, previousMouse.y - c.y);
   previousMouse = c;
@@ -606,7 +624,7 @@ void launchPet(void) {
                            if (game || score != 5 ||
                                fabs(elapsedMs - 1250) > .01)
                              exit(18);
-                           exit(0);
+                           testChat(0);
                          });
         });
   }

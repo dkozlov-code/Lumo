@@ -8,6 +8,8 @@ use std::{
 };
 unsafe extern "C" {
     fn launchPet();
+    fn openChat();
+    fn setChatModel(index: i32);
     fn interact(kind: i32);
     fn setHome(enabled: i32);
     fn hideDashboard();
@@ -19,6 +21,13 @@ unsafe extern "C" {
     fn setMood(m: i32);
 }
 const MODELS: [&str; 2] = ["smollm2:135m", "qwen2.5:0.5b"];
+fn sync_model(model: &str) {
+    let index = MODELS
+        .iter()
+        .position(|m| *m == model)
+        .map_or(0, |i| i as i32 + 1);
+    unsafe { setChatModel(index) }
+}
 type ResultMsg = Result<(String, Option<i8>), String>;
 struct Dashboard {
     book: Book,
@@ -117,6 +126,7 @@ impl Dashboard {
                     dirty = true
                 }
                 Ok((model, None)) => {
+                    sync_model(&model);
                     self.book.model = model;
                     self.book.automatic.clear();
                     dirty = true
@@ -275,6 +285,9 @@ impl Dashboard {
                 row()
                     .justify_center()
                     .gap_2()
+                    .when(!self.book.model.is_empty(), |r| {
+                        r.child(button(14, "Чат".into(), |_| unsafe { openChat() }, cx))
+                    })
                     .child(button(11, "✦  Искра".into(), |_| pet(1), cx))
                     .child(button(12, "♫  Танец".into(), |_| pet(2), cx))
                     .child(button(
@@ -516,6 +529,7 @@ impl Dashboard {
                         "Правила".into(),
                         |s| {
                             s.pending = None;
+                            sync_model("");
                             s.book.model.clear();
                             s.book.automatic.clear();
                             s.status.clear()
@@ -536,6 +550,7 @@ impl Dashboard {
                         .into(),
                         |s| {
                             if s.erase {
+                                sync_model("");
                                 s.book = Book {
                                     paused: true,
                                     ..Default::default()
@@ -636,8 +651,10 @@ pub fn run() {
                         }
                     })
                     .detach();
+                    let book = Book::load().expect("Unreadable activity.json");
+                    sync_model(&book.model);
                     Dashboard {
-                        book: Book::load().expect("Unreadable activity.json"),
+                        book,
                         tab: 0,
                         page: 0,
                         yesterday: false,
