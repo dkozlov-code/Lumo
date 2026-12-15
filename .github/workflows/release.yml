@@ -26,9 +26,10 @@ jobs:
           cp Info.plist Lumo.app/Contents/
           codesign --force --sign - Lumo.app
           codesign --verify Lumo.app
+          python3 -c "import subprocess; subprocess.run(['Lumo.app/Contents/MacOS/lumo', '--lumo-smoke-test'], check=True, timeout=30)"
           ditto -c -k --keepParent Lumo.app Lumo-macOS-arm64.zip
           shasum -a 256 Lumo-macOS-arm64.zip > SHA256.txt
-          gh release create "v0.1.${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" Lumo-macOS-arm64.zip SHA256.txt --target "$GITHUB_SHA" --title "Lumo · build $GITHUB_RUN_NUMBER" --notes "Apple Silicon · macOS 14+ · Ad hoc signature, no notarization."
+          gh release create "v0.2.${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" Lumo-macOS-arm64.zip SHA256.txt --target "$GITHUB_SHA" --title "Lumo 0.2 · build $GITHUB_RUN_NUMBER" --notes "Apple Silicon · macOS 14+ · Ad hoc signature, no notarization."
         env:
           GH_TOKEN: ${{ github.token }}
   pages:

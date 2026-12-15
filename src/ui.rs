@@ -8,6 +8,13 @@ use std::{
 };
 unsafe extern "C" {
     fn launchPet();
+    fn interact(kind: i32);
+    fn setHome(enabled: i32);
+    fn hideDashboard();
+    fn showDashboard();
+    fn isSleeping() -> i32;
+    fn loginState() -> i32;
+    fn toggleLogin() -> i32;
     fn activity(sites: i32) -> *const c_char;
     fn setMood(m: i32);
 }
@@ -15,6 +22,7 @@ const MODELS: [&str; 2] = ["smollm2:135m", "qwen2.5:0.5b"];
 type ResultMsg = Result<(String, Option<i8>), String>;
 struct Dashboard {
     book: Book,
+    tab: usize,
     page: usize,
     yesterday: bool,
     status: String,
@@ -153,8 +161,8 @@ fn button(
     div()
         .id(("button", id))
         .cursor_pointer()
-        .rounded_lg()
-        .bg(rgb(0x292641))
+        .rounded_full()
+        .bg(rgb(0x282437))
         .px_3()
         .py_2()
         .hover(|s| s.bg(rgb(0x473875)))
@@ -168,8 +176,133 @@ fn button(
             cx.notify()
         }))
 }
-impl Render for Dashboard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+const MINT: u32 = 0x84efd9;
+const ROSE: u32 = 0xff9ab2;
+const LILAC: u32 = 0xbda4fa;
+fn row() -> Div {
+    div().flex().items_center().justify_between().gap_2()
+}
+fn col() -> Div {
+    div().flex().flex_col()
+}
+fn soft(text: impl Into<SharedString>) -> Div {
+    div().text_color(rgb(0xa9a5bc)).text_xs().child(text.into())
+}
+fn pet(kind: i32) {
+    unsafe { interact(kind) }
+}
+fn game_tile(
+    kind: i32,
+    title: &'static str,
+    sub: &'static str,
+    tint: u32,
+    cx: &mut Context<Dashboard>,
+) -> impl IntoElement {
+    col()
+        .id(("play", kind as usize))
+        .cursor_pointer()
+        .flex_1()
+        .gap_2()
+        .rounded_xl()
+        .border_1()
+        .border_color(rgba(0xffffff10))
+        .bg(linear_gradient(
+            135.,
+            linear_color_stop(rgb(if kind == 4 { 0x302747 } else { 0x1a3338 }), 0.),
+            linear_color_stop(rgb(0x201e30), 1.),
+        ))
+        .p_4()
+        .hover(|s| s.border_color(rgb(tint)))
+        .child(
+            row()
+                .text_color(rgb(tint))
+                .text_lg()
+                .child(if kind == 4 { "✧   ·  ✦" } else { "ϟ" })
+                .child("↗"),
+        )
+        .child(div().text_base().child(title))
+        .child(soft(sub))
+        .on_click(cx.listener(move |_, _, _, _| pet(kind)))
+}
+impl Dashboard {
+    fn companion(&self, cx: &mut Context<Self>) -> Div {
+        let mut sky = col()
+            .relative()
+            .w_full()
+            .h(px(226.))
+            .items_center()
+            .justify_center();
+        for (d, c) in [(222., 0x201c33), (182., 0x292040), (144., 0x35245b)] {
+            sky = sky.child(div().absolute().size(px(d)).rounded_full().bg(rgb(c)));
+        }
+        for (x, y, glyph) in [
+            (-144., -38., "✧"),
+            (127., -71., "·"),
+            (140., 20., "✦"),
+            (-112., 64., "·"),
+            (104., 67., "✧"),
+            (-105., -79., "·"),
+        ] {
+            sky = sky.child(
+                div()
+                    .absolute()
+                    .ml(px(x * 2.))
+                    .mt(px(y * 2.))
+                    .text_color(rgb(LILAC))
+                    .child(glyph),
+            );
+        }
+        let asleep = unsafe { isSleeping() != 0 };
+        col()
+            .gap_3()
+            .child(sky)
+            .child(
+                col()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xl()
+                            .child(if asleep { "Тихий час" } else { "Lumo" }),
+                    )
+                    .child(soft(if asleep {
+                        "Нажмите на огонёк, чтобы разбудить"
+                    } else {
+                        "Проведите курсором по огоньку, чтобы погладить"
+                    })),
+            )
+            .child(
+                row()
+                    .justify_center()
+                    .gap_2()
+                    .child(button(11, "✦  Искра".into(), |_| pet(1), cx))
+                    .child(button(12, "♫  Танец".into(), |_| pet(2), cx))
+                    .child(button(
+                        13,
+                        if asleep {
+                            "☀  Подъём"
+                        } else {
+                            "☾  Сон"
+                        }
+                        .into(),
+                        move |_| pet(if asleep { 7 } else { 3 }),
+                        cx,
+                    )),
+            )
+            .child(
+                row()
+                    .mt_3()
+                    .child("Игры")
+                    .child(soft("Правый клик для выхода")),
+            )
+            .child(
+                row()
+                    .gap_3()
+                    .child(game_tile(4, "Догонялки", "8 поимок за 20 с", LILAC, cx))
+                    .child(game_tile(5, "Сигнал", "Ждите вспышку", MINT, cx)),
+            )
+    }
+    fn journal(&mut self, cx: &mut Context<Self>) -> Div {
         let mut rows: Vec<_> = self
             .book
             .days
@@ -179,56 +312,94 @@ impl Render for Dashboard {
             .map(|(k, v)| (k.clone(), *v, self.book.class(k)))
             .collect();
         rows.sort_by_key(|r| std::cmp::Reverse(r.1));
-        let sum = |label: i8| duration(rows.iter().filter(|r| r.2 == label).map(|r| r.1).sum());
-        let row = || div().flex().items_center().justify_between().gap_2();
-        let mut view = div()
-            .size_full()
-            .bg(rgb(0x131222))
-            .text_color(rgb(0xf4f2ff))
-            .text_sm()
-            .p_6()
+        let total = rows.iter().map(|r| r.1).sum::<u64>();
+        let mut bar = div()
             .flex()
-            .flex_col()
-            .gap_3()
+            .w_full()
+            .h(px(8.))
+            .rounded_full()
+            .overflow_hidden()
+            .bg(rgb(0x302c42));
+        let mut legend = row();
+        for (class, name, color) in [
+            (1, "Фокус", MINT),
+            (-1, "Отвлечения", ROSE),
+            (0, "Прочее", LILAC),
+        ] {
+            let n = rows
+                .iter()
+                .filter(|r| r.2 == class)
+                .map(|r| r.1)
+                .sum::<u64>();
+            bar = bar.child(
+                div()
+                    .h_full()
+                    .w(relative(n as f32 / total.max(1) as f32))
+                    .bg(rgb(color)),
+            );
+            legend = legend.child(
+                col()
+                    .gap_1()
+                    .child(soft(name))
+                    .child(div().text_color(rgb(color)).child(duration(n))),
+            );
+        }
+        let pages = rows.len().div_ceil(5).max(1);
+        self.page = self.page.min(pages - 1);
+        let mut list = col().gap_1().h(px(229.));
+        if rows.is_empty() {
+            list = list
+                .justify_center()
+                .items_center()
+                .child(soft("За этот день пока нет активности"))
+        }
+        for (i, (key, secs, label)) in rows.into_iter().skip(self.page * 5).take(5).enumerate() {
+            let (title, color) = match label {
+                1 => ("Фокус", MINT),
+                -1 => ("Отвлекает", ROSE),
+                _ => ("Прочее", LILAC),
+            };
+            list = list.child(
+                row()
+                    .h(px(41.))
+                    .child(div().flex_1().truncate().child(key.clone()))
+                    .child(soft(duration(secs)))
+                    .child(
+                        div()
+                            .w(px(109.))
+                            .text_center()
+                            .text_xs()
+                            .text_color(rgb(color))
+                            .child(button(
+                                20 + i,
+                                title.into(),
+                                move |s| {
+                                    s.book.labels.insert(
+                                        key.clone(),
+                                        match label {
+                                            1 => -1,
+                                            -1 => 0,
+                                            _ => 1,
+                                        },
+                                    );
+                                },
+                                cx,
+                            )),
+                    ),
+            );
+        }
+        let mut view = col()
+            .gap_4()
+            .pt_5()
             .child(
                 row()
-                    .child(div().text_2xl().child("✦  Lumo"))
-                    .child(button(
-                        0,
-                        if self.book.paused {
-                            "Начать учёт"
-                        } else {
-                            "Пауза"
-                        }
-                        .into(),
-                        |s| {
-                            s.book.paused = !s.book.paused;
-                            s.last = Instant::now()
-                        },
-                        cx,
-                    ))
-                    .child(button(
-                        1,
-                        format!(
-                            "Домены  {}",
-                            if self.book.sites {
-                                "вкл"
-                            } else {
-                                "выкл"
-                            }
-                        ),
-                        |s| s.book.sites = !s.book.sites,
-                        cx,
-                    )),
-            )
-            .child(
-                row()
+                    .child(div().text_2xl().child(duration(total)))
                     .child(button(
                         2,
                         if self.yesterday {
-                            "Вчера"
+                            "Вчера  ⇄"
                         } else {
-                            "Сегодня"
+                            "Сегодня  ⇄"
                         }
                         .into(),
                         |s| {
@@ -236,55 +407,19 @@ impl Render for Dashboard {
                             s.page = 0
                         },
                         cx,
-                    ))
-                    .child(
-                        div()
-                            .text_color(rgb(0x81f9e4))
-                            .child(format!("Фокус  {}", sum(1))),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(0xff9ebd))
-                            .child(format!("Отвлечение  {}", sum(-1))),
-                    )
-                    .child(format!("Прочее  {}", sum(0))),
-            );
-        let pages = rows.len().div_ceil(7).max(1);
-        self.page = self.page.min(pages - 1);
-        let mut list = div().flex().flex_col().gap_1().h(px(310.));
-        if rows.is_empty() {
-            list = list.child("Здесь появится время в активных приложениях.")
-        }
-        for (i, (key, secs, label)) in rows.into_iter().skip(self.page * 7).take(7).enumerate() {
-            let title = match label {
-                1 => "Фокус",
-                -1 => "Отвлекает",
-                _ => "Прочее",
-            };
-            list = list.child(
-                row()
-                    .child(div().w(px(280.)).truncate().child(key.clone()))
-                    .child(duration(secs))
-                    .child(button(
-                        20 + i,
-                        title.into(),
-                        move |s| {
-                            s.book.labels.insert(
-                                key.clone(),
-                                match label {
-                                    1 => -1,
-                                    -1 => 0,
-                                    _ => 1,
-                                },
-                            );
-                        },
-                        cx,
                     )),
-            );
-        }
-        view = view
-            .child(list)
+            )
+            .child(bar)
+            .child(legend)
             .child(
+                row()
+                    .mt_3()
+                    .child("Активность")
+                    .child(soft("Нажмите на категорию для смены")),
+            )
+            .child(list);
+        if pages > 1 {
+            view = view.child(
                 row()
                     .child(button(
                         3,
@@ -292,26 +427,81 @@ impl Render for Dashboard {
                         |s| s.page = s.page.saturating_sub(1),
                         cx,
                     ))
-                    .child(format!(
-                        "{} / {}   ·   Нажмите категорию, чтобы изменить",
-                        self.page + 1,
-                        pages
-                    ))
+                    .child(soft(format!("{} / {}", self.page + 1, pages)))
                     .child(button(4, "→".into(), |s| s.page += 1, cx)),
             )
-            .child(format!(
-                "Локальная модель через Ollama   ·   {}",
+        }
+        view
+    }
+    fn settings(&self, cx: &mut Context<Self>) -> Div {
+        let login = unsafe { loginState() };
+        col()
+            .gap_3()
+            .pt_5()
+            .child(
+                row().child("Запускать при входе").child(button(
+                    9,
+                    match login {
+                        1 => "Вкл",
+                        2 => "Разрешить в macOS",
+                        _ => "Выкл",
+                    }
+                    .into(),
+                    |s| {
+                        s.status = if unsafe { toggleLogin() } == 0 {
+                            "Проверьте «Объекты входа» в macOS".into()
+                        } else {
+                            String::new()
+                        }
+                    },
+                    cx,
+                )),
+            )
+            .child(
+                row().child("Учёт времени").child(button(
+                    0,
+                    if self.book.paused {
+                        "Продолжить"
+                    } else {
+                        "Пауза"
+                    }
+                    .into(),
+                    |s| {
+                        s.book.paused = !s.book.paused;
+                        s.last = Instant::now()
+                    },
+                    cx,
+                )),
+            )
+            .child(
+                row().child("Домены сайтов").child(button(
+                    1,
+                    if self.book.sites {
+                        "Вкл"
+                    } else {
+                        "Выкл"
+                    }
+                    .into(),
+                    |s| s.book.sites = !s.book.sites,
+                    cx,
+                )),
+            )
+            .child(soft("При закрытии окна огонёк остаётся в строке меню."))
+            .child(div().mt_4().child("Категории"))
+            .child(soft(format!(
+                "Локально через Ollama   ·   {}",
                 if self.book.model.is_empty() {
-                    "правила"
+                    "Правила"
                 } else {
                     &self.book.model
                 }
-            ))
+            )))
             .child(
                 row()
+                    .text_xs()
                     .child(button(
                         7,
-                        "↓ SmolLM2 135M".into(),
+                        "↓ SmolLM2".into(),
                         |s| s.job(MODELS[0].into(), None),
                         cx,
                     ))
@@ -323,7 +513,7 @@ impl Render for Dashboard {
                     ))
                     .child(button(
                         5,
-                        "Только правила".into(),
+                        "Правила".into(),
                         |s| {
                             s.pending = None;
                             s.book.model.clear();
@@ -333,44 +523,103 @@ impl Render for Dashboard {
                         cx,
                     )),
             )
+            .child(soft(self.status.clone()))
             .child(
-                row().child(self.status.clone()).child(button(
-                    6,
-                    if self.erase {
-                        "Подтвердить удаление"
-                    } else {
-                        "Стереть историю"
-                    }
-                    .into(),
-                    |s| {
-                        if s.erase {
-                            s.book = Book {
-                                paused: true,
-                                ..Default::default()
-                            };
-                            s.pending = None;
-                            s.status.clear();
-                            s.erase = false
+                row().mt_4().child("Данные на Mac").child(
+                    div().text_color(rgb(ROSE)).child(button(
+                        6,
+                        if self.erase {
+                            "Подтвердить"
                         } else {
-                            s.erase = true
+                            "Стереть историю"
                         }
-                    },
-                    cx,
-                )),
+                        .into(),
+                        |s| {
+                            if s.erase {
+                                s.book = Book {
+                                    paused: true,
+                                    ..Default::default()
+                                };
+                                s.pending = None;
+                                s.status.clear();
+                                s.erase = false
+                            } else {
+                                s.erase = true
+                            }
+                        },
+                        cx,
+                    )),
+                ),
+            )
+    }
+}
+impl Render for Dashboard {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut tabs = row()
+            .justify_center()
+            .gap_1()
+            .rounded_full()
+            .bg(rgb(0x211f30))
+            .p_1();
+        for (i, title) in ["Огонёк", "Время", "Настройки"].into_iter().enumerate()
+        {
+            let active = self.tab == i;
+            tabs = tabs.child(
+                div()
+                    .id(("tab", i))
+                    .cursor_pointer()
+                    .flex_1()
+                    .text_center()
+                    .py_2()
+                    .rounded_full()
+                    .text_color(rgb(if active { 0x17132a } else { 0xbdb8cf }))
+                    .bg(rgb(if active { 0xd9cbff } else { 0x211f30 }))
+                    .hover(move |s| if active { s } else { s.bg(rgb(0x322c43)) })
+                    .child(title)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.tab = i;
+                        s.erase = false;
+                        unsafe { setHome((i == 0) as i32) };
+                        cx.notify()
+                    })),
             );
-        view
+        }
+        let content = match self.tab {
+            0 => self.companion(cx),
+            1 => self.journal(cx),
+            _ => self.settings(cx),
+        };
+        col()
+            .size_full()
+            .bg(linear_gradient(
+                160.,
+                linear_color_stop(rgb(0x181626), 0.),
+                linear_color_stop(rgb(0x100f19), 1.),
+            ))
+            .text_color(rgb(0xf7f4ff))
+            .text_sm()
+            .px_6()
+            .pt_4()
+            .child(tabs)
+            .child(content)
     }
 }
 pub fn run() {
-    Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(610.), px(714.)), cx);
+    let app = Application::new();
+    app.on_reopen(|_| unsafe { showDashboard() });
+    app.run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(448.), px(618.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(610.), px(714.))),
+                window_min_size: Some(size(px(448.), px(618.))),
                 ..Default::default()
             },
-            |_, cx| {
+            |window, cx| {
+                window.on_window_should_close(cx, |_, _| {
+                    unsafe { hideDashboard() };
+                    false
+                });
                 cx.new(|cx| {
                     cx.spawn(async move |weak, cx| {
                         loop {
@@ -389,6 +638,7 @@ pub fn run() {
                     .detach();
                     Dashboard {
                         book: Book::load().expect("Unreadable activity.json"),
+                        tab: 0,
                         page: 0,
                         yesterday: false,
                         status: String::new(),

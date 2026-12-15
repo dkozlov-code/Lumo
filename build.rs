@@ -6,7 +6,13 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("pet");
-        for framework in ["AppKit", "QuartzCore", "SceneKit", "CoreGraphics"] {
+        for framework in [
+            "ServiceManagement",
+            "AppKit",
+            "QuartzCore",
+            "SceneKit",
+            "CoreGraphics",
+        ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }
