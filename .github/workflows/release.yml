@@ -15,9 +15,10 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     steps:
       - uses: actions/checkout@v4
+      - run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       - run: rustup update stable && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+      - run: cargo test --locked --release
       - run: cargo build --locked --release
       - run: |
           mkdir -p Lumo.app/Contents/MacOS
